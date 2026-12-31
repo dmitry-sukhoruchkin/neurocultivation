@@ -1,0 +1,145 @@
+services:
+  # 1. Next.js Frontend + Server Proxy (http://localhost:3000)
+  # Auto-connects and auto-authenticates to cacf-sandbox with ZERO manual token copy/paste.
+  cacf-frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: cacf-frontend
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - NODE_ENV=production
+      - CACF_LOCAL_SANDBOX_URL=http://cacf-sandbox:8765
+      - CACF_LOCAL_SANDBOX_TOKEN=${CACF_SANDBOX_TOKEN:-cacf-local-compose-auto-token}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+      - /app/.next/cache:rw,noexec,nosuid,size=512m
+    depends_on:
+      - cacf-sandbox
+    restart: unless-stopped
+
+  # 2. Hardened PyTorch + HuggingFace GPU Sandbox Worker v1.6
+  # Enforces direct embedding-level coupling (Z_neural 140-D -> CrossModalNeuralProjector -> inputs_embeds).
+  # Text-only wrappers (Ollama) are intentionally excluded.
+  # For RTX 5090 Blackwell (CUDA 12.8):
+  #   SANDBOX_BASE_IMAGE=nvidia/cuda:12.8.0-runtime-ubuntu24.04 PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cu128 docker compose up --build
+  cacf-sandbox:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile.sandbox
+      args:
+        BASE_IMAGE: ${SANDBOX_BASE_IMAGE:-nvidia/cuda:12.6.3-runtime-ubuntu24.04}
+        PYTORCH_INDEX_URL: ${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu126}
+    container_name: cacf-sandbox-worker
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      - CACF_SANDBOX_HOST=0.0.0.0
+      - CACF_SANDBOX_PORT=8765
+      - CACF_ALLOWED_ORIGIN=${CACF_ALLOWED_ORIGIN:-http://localhost:3000}
+      - CACF_SANDBOX_TOKEN=${CACF_SANDBOX_TOKEN:-cacf-local-compose-auto-token}
+      - CACF_DEV_NO_AUTH=${CACF_DEV_NO_AUTH:-1}
+      - HF_HOME=/workspace/hf_cache
+      - TMPDIR=/workspace/hf_cache/.tmp
+      - CACF_PROJECTOR_PATH=/workspace/hf_cache/cacf_projector.pt
+      - CACF_AUTO_PROVISION=${CACF_AUTO_PROVISION:-0}
+      - CACF_AUTO_START_BLE_LSL=${CACF_AUTO_START_BLE_LSL:-1}
+      - CACF_AUTO_LOAD_CACHED_MODEL=${CACF_AUTO_LOAD_CACHED_MODEL:-1}
+      - DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+    volumes:
+      - ./sandbox:/app:ro
+      - hf_models_cache:/workspace/hf_cache
+      - /run/dbus:/run/dbus
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - apparmor=unconfined
+    pids_limit: 256
+    mem_limit: 14g
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=2g
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # 3. Optional CPU-Only Full Stack (for machines without NVIDIA GPU):
+  # Run: docker compose --profile cpu up --build cacf-frontend-cpu cacf-sandbox-cpu
+  cacf-sandbox-cpu:
+    profiles: ["cpu"]
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile.sandbox
+      args:
+        BASE_IMAGE: python:3.12-slim
+        PYTORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    container_name: cacf-sandbox-cpu
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      - CACF_SANDBOX_HOST=0.0.0.0
+      - CACF_SANDBOX_PORT=8765
+      - CACF_ALLOWED_ORIGIN=${CACF_ALLOWED_ORIGIN:-http://localhost:3000}
+      - CACF_SANDBOX_TOKEN=${CACF_SANDBOX_TOKEN:-cacf-local-compose-auto-token}
+      - CACF_DEV_NO_AUTH=${CACF_DEV_NO_AUTH:-1}
+      - HF_HOME=/workspace/hf_cache
+      - TMPDIR=/workspace/hf_cache/.tmp
+      - CACF_PROJECTOR_PATH=/workspace/hf_cache/cacf_projector.pt
+      - CACF_AUTO_START_BLE_LSL=${CACF_AUTO_START_BLE_LSL:-1}
+      - CACF_AUTO_LOAD_CACHED_MODEL=${CACF_AUTO_LOAD_CACHED_MODEL:-1}
+      - DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+    volumes:
+      - ./sandbox:/app:ro
+      - hf_models_cache:/workspace/hf_cache
+      - /run/dbus:/run/dbus
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - apparmor=unconfined
+    pids_limit: 256
+    mem_limit: 8g
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+    restart: unless-stopped
+
+  cacf-frontend-cpu:
+    profiles: ["cpu"]
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: cacf-frontend-cpu
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - NODE_ENV=production
+      - CACF_LOCAL_SANDBOX_URL=http://cacf-sandbox-cpu:8765
+      - CACF_LOCAL_SANDBOX_TOKEN=${CACF_SANDBOX_TOKEN:-cacf-local-compose-auto-token}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+      - /app/.next/cache:rw,noexec,nosuid,size=512m
+    depends_on:
+      - cacf-sandbox-cpu
+    restart: unless-stopped
+
+volumes:
+  hf_models_cache:
+    name: cacf_hf_models_cache

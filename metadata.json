@@ -1,0 +1,6 @@
+{
+  "name": "Neurocultivation — Working-Memory Agent",
+  "description": "Device-free working-memory state estimator, adaptive cognitive tasks, branching DAG value-evolution environment, and optional FreeEEG16 phase-relational workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

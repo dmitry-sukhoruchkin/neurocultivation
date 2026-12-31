@@ -1,0 +1,40 @@
+# Hardened PyTorch + HuggingFace GPU Sandbox Worker v1.6
+# Named `Dockerfile.sandbox` (with extension, like `Dockerfile.runpod`) so AI Studio ZIP export keeps it.
+ARG BASE_IMAGE=nvidia/cuda:12.6.3-runtime-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+# CRITICAL: ARG PYTORCH_INDEX_URL MUST be declared AFTER FROM so Docker keeps its value in RUN.
+ARG PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cu126
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV HF_HOME=/workspace/hf_cache
+ENV TMPDIR=/workspace/hf_cache/.tmp
+ENV CACF_PROJECTOR_PATH=/workspace/hf_cache/cacf_projector.pt
+
+# Layer 1 (Immutable OS Python runtime; skipped automatically on python:3.12-slim CPU profile)
+RUN command -v pip3 >/dev/null 2>&1 || \
+    (apt-get update && apt-get install -y --no-install-recommends python3 python3-pip && rm -rf /var/lib/apt/lists/*)
+
+# Layer 2 (Immutable ~3 GB PyTorch layer — isolated from transformers/pylsl/bleak/COPY so cache is preserved)
+RUN pip3 install --no-cache-dir --break-system-packages --index-url "${PYTORCH_INDEX_URL}" torch
+
+# Layer 3 (Cached HuggingFace Transformers stack — separate layer)
+RUN pip3 install --no-cache-dir --break-system-packages transformers accelerate safetensors huggingface_hub
+
+# Layer 4 (Fast, independent EEG LSL & BLE helpers — never invalidates PyTorch/HF cache)
+RUN pip3 install --no-cache-dir --break-system-packages pylsl bleak || true
+
+# Hardened non-root sandbox user + writable cache & temp dirs
+RUN groupadd -g 10001 cacf && useradd -u 10001 -g cacf -m -s /usr/sbin/nologin cacf \
+    && mkdir -p /app /workspace/hf_cache /workspace/hf_cache/.tmp \
+    && chown -R 10001:10001 /app /workspace
+
+# Layer 5 (Always LAST — <0.1s copy; also bind-mounted via ./sandbox:/app:ro in docker-compose.yml)
+WORKDIR /app
+COPY --chown=10001:10001 cacf_sandbox_worker.py direct_ble_to_lsl.py /app/
+
+USER 10001:10001
+
+EXPOSE 8765
+CMD ["python3", "/app/cacf_sandbox_worker.py"]

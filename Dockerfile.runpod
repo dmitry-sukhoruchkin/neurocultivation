@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1
+# RunPod All-in-One Image: Next.js Frontend (port 3000) + Hardened PyTorch/HF GPU Sandbox Worker v1.6 (port 8765)
+# Native embedding-level coupling (Z_neural -> CrossModalNeuralProjector -> inputs_embeds). No text-only Ollama wrapper.
+# Supports RTX 5090 (Blackwell, CUDA 12.8), RTX 4090, RTX 3090, and RTX 3060.
+
+FROM node:20-bookworm-slim AS frontend-builder
+WORKDIR /build
+COPY package.json package-lock.json* ./
+RUN --mount=type=cache,target=/root/.npm npm ci || npm install
+COPY . .
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+
+FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04 AS runtime
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
+ENV CACF_SANDBOX_HOST=0.0.0.0
+ENV CACF_SANDBOX_PORT=8765
+ENV CACF_LOCAL_SANDBOX_URL=http://127.0.0.1:8765
+ENV HF_HOME=/workspace/hf_cache
+ENV CACF_PROJECTOR_PATH=/workspace/hf_cache/cacf_projector.pt
+
+# Layer 1 (Immutable): OS + Node.js 20 + Python 3
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl gnupg python3 python3-pip \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer 2 (Immutable — NEVER chain small packages or COPY here to preserve 3GB torch cache!)
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip3 install --break-system-packages --index-url https://download.pytorch.org/whl/cu128 torch
+
+# Layer 3 (Cached): HuggingFace Transformers stack
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip3 install --break-system-packages transformers accelerate safetensors huggingface_hub
+
+# Layer 4 (Fast, independent): EEG LSL & BLE helpers (never invalidates torch/transformers cache)
+RUN --mount=type=cache,target=/root/.cache/pip \
+    (pip3 install --break-system-packages pylsl bleak || true)
+
+RUN groupadd -g 10001 cacf && useradd -u 10001 -g cacf -m -s /bin/bash cacf \
+    && mkdir -p /workspace/hf_cache && chown -R 10001:10001 /workspace
+
+# Layer 5 (Always last, fast app copy)
+WORKDIR /app
+COPY --from=frontend-builder --chown=10001:10001 /build/.next/standalone ./frontend/
+COPY --from=frontend-builder --chown=10001:10001 /build/.next/static ./frontend/.next/static
+COPY --from=frontend-builder --chown=10001:10001 /build/public ./frontend/public
+COPY --chown=10001:10001 sandbox/cacf_sandbox_worker.py ./sandbox/cacf_sandbox_worker.py
+COPY --chown=10001:10001 sandbox/direct_ble_to_lsl.py ./sandbox/direct_ble_to_lsl.py
+COPY --chown=10001:10001 scripts/runpod-all-in-one.sh ./runpod-all-in-one.sh
+RUN chmod +x /app/runpod-all-in-one.sh /app/sandbox/cacf_sandbox_worker.py /app/sandbox/direct_ble_to_lsl.py
+
+USER 10001:10001
+EXPOSE 3000 8765
+CMD ["/app/runpod-all-in-one.sh"]
